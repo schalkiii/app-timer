@@ -2,6 +2,10 @@
 name = "app-timer"
 version = "0.1.0"
 edition = "2024"
+description = "Kill a chosen Windows process at a set time"
+license = "MIT"
+repository = "https://github.com/schalkiii/app-timer"
+readme = "README.md"
 
 [dependencies]
 chrono = "0.4"
