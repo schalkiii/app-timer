@@ -1,6 +1,6 @@
 [package]
 name = "app-timer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Kill a chosen Windows process at a set time"
 license = "MIT"
@@ -17,3 +17,7 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.release]
+strip = true
+lto = "thin"
