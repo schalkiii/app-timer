@@ -1,0 +1,34 @@
+# app-timer
+
+Windows 小工具：到点自动结束指定进程。Rust + GPUI，单窗口深色界面，一个 exe 直接跑。
+
+## 怎么跑
+
+- 开发运行：`cargo run`
+- 发布构建：`cargo build --release`，产物在 `target\release\app-timer.exe`
+- 本机直连 crates.io 很慢，编译时带镜像参数：
+
+```
+cargo --config "source.crates-io.replace-with='rsproxy-sparse'" --config "source.rsproxy-sparse.registry='sparse+https://rsproxy.cn/index/'" build --release
+```
+
+## 技术栈
+
+- Rust 2024 edition
+- gpui 0.2.2（Zed 的界面框架，GPU 绘制，自己画标题栏和控件）
+- sysinfo 0.40（枚举进程和内存）
+- chrono 0.4（本地时间，算“指定时刻”还差多久）
+
+## 目录与约定
+
+- `src/main.rs` 是全部代码：`TextField` 输入框、进程快照、计时规则、界面渲染
+- 结束进程统一走 `taskkill /IM <进程名> /T /F`，放在后台线程执行，避免卡界面
+- 界面文案用中文，代码注释用英文
+- 颜色集中在文件顶部常量（BG / PANEL / ACCENT 等），换主题只改那一块
+- 编译产物不进版本库：`target/`、`dist/` 已忽略
+
+## 当前状态
+
+- v0.1.0：进程列表（按内存排序、搜索、同名合并计数）、倒计时、指定时刻、多个任务并行、日志、立即结束
+- 已知限制：按进程名结束，同名多实例会一起结束；没有托盘；输入框不支持选中、复制粘贴和输入法联想
+- 发版流程：提交后打 `v*` 标签并推送，GitHub Actions 自动构建 exe 并发布到 Releases

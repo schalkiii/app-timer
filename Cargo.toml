@@ -1,0 +1,15 @@
+[package]
+name = "app-timer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4"
+gpui = "0.2.2"
+sysinfo = "0.40.5"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
