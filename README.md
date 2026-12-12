@@ -1,5 +1,7 @@
 # 定时结束程序
 
+![release](https://github.com/schalkiii/app-timer/actions/workflows/release.yml/badge.svg)
+
 Windows 上的小工具：挑一个正在跑的程序，设个时间，到点自动把它结束掉。用 Rust + GPUI 写的，界面是深色单窗口，没有安装包，一个 exe 直接跑。
 
 ![界面](screenshot.png)
