@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -29,6 +28,80 @@ fn c(v: u32) -> Rgba {
 }
 
 // ---------------------------------------------------------------------------
+// Minimal Win32 bindings: terminate a process by pid, and relaunch elevated.
+// Keeping the calls local avoids decoding console output, which on a Chinese
+// Windows is GBK and used to come back as mojibake.
+// ---------------------------------------------------------------------------
+
+mod win {
+    use std::ffi::c_void;
+
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        pub fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+        pub fn IsUserAnAdmin() -> i32;
+    }
+}
+
+fn terminate_pid(pid: u32) -> Result<(), u32> {
+    unsafe {
+        let handle = win::OpenProcess(win::PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return Err(win::GetLastError());
+        }
+        let ok = win::TerminateProcess(handle, 1);
+        let error = if ok == 0 { Some(win::GetLastError()) } else { None };
+        win::CloseHandle(handle);
+        match error {
+            Some(code) => Err(code),
+            None => Ok(()),
+        }
+    }
+}
+
+fn is_admin() -> bool {
+    unsafe { win::IsUserAnAdmin() != 0 }
+}
+
+fn relaunch_as_admin() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        win::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    result as isize > 32
+}
+
+// ---------------------------------------------------------------------------
 // Single line text field. Keyboard input is handled directly from key events,
 // which keeps the widget small and predictable on Windows.
 // ---------------------------------------------------------------------------
@@ -38,15 +111,25 @@ struct TextField {
     content: String,
     placeholder: SharedString,
     digits_only: bool,
+    max_len: usize,
+    compact: bool,
 }
 
 impl TextField {
-    fn new(placeholder: impl Into<SharedString>, digits_only: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        placeholder: impl Into<SharedString>,
+        digits_only: bool,
+        max_len: usize,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
             placeholder: placeholder.into(),
             digits_only,
+            max_len,
+            compact,
         }
     }
 
@@ -83,7 +166,7 @@ impl TextField {
             } else {
                 !chars.chars().any(|ch| ch.is_control())
             };
-            if acceptable && self.content.chars().count() < 48 {
+            if acceptable && self.content.chars().count() < self.max_len {
                 self.content.push_str(chars);
                 cx.notify();
                 cx.stop_propagation();
@@ -102,15 +185,46 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
         let empty = self.content.is_empty();
+        let height = if self.compact { px(30.) } else { px(34.) };
+        let padding = if self.compact { px(8.) } else { px(12.) };
+        let radius = if self.compact { px(6.) } else { px(8.) };
+
+        let text = div()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .text_sm()
+            .text_color(if empty { c(MUTED) } else { c(TEXT) })
+            .child(if empty {
+                self.placeholder.clone()
+            } else {
+                SharedString::from(self.content.clone())
+            });
+
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden();
+
+        // Text and caret share one flex container, otherwise the caret gets
+        // pushed all the way to the right edge of the box.
+        let row = if focused && empty {
+            row.child(caret_bar()).child(text)
+        } else if focused {
+            row.child(text).child(caret_bar())
+        } else {
+            row.child(text)
+        };
 
         div()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .h(px(34.))
+            .h(height)
             .w_full()
-            .px_3()
-            .rounded(px(8.))
+            .px(padding)
+            .rounded(radius)
             .bg(c(PANEL))
             .border_1()
             .border_color(if focused { c(ACCENT) } else { c(BORDER) })
@@ -124,26 +238,17 @@ impl Render for TextField {
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_sm()
-                    .text_color(if empty { c(MUTED) } else { c(TEXT) })
-                    .child(if empty {
-                        self.placeholder.clone()
-                    } else {
-                        SharedString::from(self.content.clone())
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(15.))
-                    .rounded_full()
-                    .bg(if focused { c(ACCENT) } else { c(PANEL) }),
-            )
+            .child(row)
     }
+}
+
+fn caret_bar() -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .w(px(1.5))
+        .h(px(15.))
+        .rounded_full()
+        .bg(c(ACCENT))
 }
 
 // ---------------------------------------------------------------------------
@@ -200,23 +305,65 @@ fn snapshot_processes() -> Vec<ProcRow> {
 }
 
 fn kill_by_name(name: &str) -> String {
-    match Command::new("taskkill")
-        .args(["/IM", name, "/T", "/F"])
-        .output()
-    {
-        Ok(output) if output.status.success() => format!("已结束 {name}"),
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr
-                .lines()
-                .next()
-                .map(|line| line.trim().to_string())
-                .filter(|line| !line.is_empty())
-                .unwrap_or_else(|| format!("退出码 {:?}", output.status.code()));
-            format!("结束 {name} 失败：{detail}")
+    let Ok(mut sys) = System::new_all() else {
+        return "读不到进程列表，没能结束".to_string();
+    };
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, process) in sys.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent.as_u32()).or_default().push(pid.as_u32());
         }
-        Err(err) => format!("调用 taskkill 失败：{err}"),
     }
+
+    let roots: Vec<u32> = sys
+        .processes()
+        .iter()
+        .filter(|(_, process)| process.name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|(pid, _)| pid.as_u32())
+        .collect();
+
+    if roots.is_empty() {
+        return format!("{name} 已经不在运行了");
+    }
+
+    // Include child processes, and kill them before their parents.
+    let mut targets = roots.clone();
+    let mut stack = roots;
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if !targets.contains(&kid) {
+                    targets.push(kid);
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    targets.reverse();
+
+    let (mut done, mut denied, mut blocked) = (0u32, 0u32, 0u32);
+    for pid in targets {
+        match terminate_pid(pid) {
+            Ok(()) => done += 1,
+            Err(5) => denied += 1, // ERROR_ACCESS_DENIED
+            Err(_) => blocked += 1,
+        }
+    }
+
+    if done > 0 && denied == 0 && blocked == 0 {
+        return format!("已结束 {name}（{done} 个进程）");
+    }
+    if denied > 0 {
+        let prefix = if done > 0 {
+            format!("已结束 {done} 个，还有 {denied} 个")
+        } else {
+            format!("{name} 的 {denied} 个进程")
+        };
+        return format!("{prefix}拒绝访问：权限不够。点右上角“管理员模式”重启后再试");
+    }
+    format!("结束 {name} 失败：{blocked} 个进程受保护，系统不让结束")
 }
 
 // ---------------------------------------------------------------------------
@@ -240,27 +387,40 @@ struct Rule {
 struct TimerApp {
     filter: Entity<TextField>,
     minutes: Entity<TextField>,
+    hour: Entity<TextField>,
+    minute: Entity<TextField>,
     procs: Vec<ProcRow>,
     selected: Option<String>,
     mode: Mode,
-    at_hour: u32,
-    at_minute: u32,
     rules: Vec<Rule>,
     logs: Vec<String>,
     next_id: u64,
+    admin: bool,
     _ticker: Task<()>,
 }
 
 impl TimerApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| TextField::new("搜索进程名，比如 chrome.exe", false, cx));
+        let filter = cx.new(|cx| TextField::new("搜索进程名，比如 chrome.exe", false, 48, false, cx));
         let minutes = cx.new(|cx| {
-            let mut field = TextField::new("分钟数", true, cx);
+            let mut field = TextField::new("分钟数", true, 4, false, cx);
             field.content = "10".to_string();
+            field
+        });
+        let hour = cx.new(|cx| {
+            let mut field = TextField::new("18", true, 2, true, cx);
+            field.content = "18".to_string();
+            field
+        });
+        let minute = cx.new(|cx| {
+            let mut field = TextField::new("00", true, 2, true, cx);
+            field.content = "00".to_string();
             field
         });
 
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+        cx.observe(&hour, |_, _, cx| cx.notify()).detach();
+        cx.observe(&minute, |_, _, cx| cx.notify()).detach();
 
         let ticker = cx.spawn(async move |this, cx| {
             loop {
@@ -280,16 +440,32 @@ impl TimerApp {
         Self {
             filter,
             minutes,
+            hour,
+            minute,
             procs: snapshot_processes(),
             selected: None,
             mode: Mode::Countdown,
-            at_hour: 18,
-            at_minute: 0,
             rules: Vec::new(),
             logs: vec!["就绪：选中左边一个进程，设定时间后点开始".to_string()],
             next_id: 1,
+            admin: is_admin(),
             _ticker: ticker,
         }
+    }
+
+    fn read_number(&self, field: &Entity<TextField>, cx: &App) -> u32 {
+        field
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+    }
+
+    fn bump(&mut self, field: &Entity<TextField>, delta: i64, modulo: u32, cx: &mut App) {
+        let current = self.read_number(field, cx) as i64;
+        let next = ((current + delta).rem_euclid(modulo as i64)) as u32;
+        field.update(cx, |field, cx| field.set_text(format!("{next:02}"), cx));
     }
 
     fn push_log(&mut self, message: String) {
@@ -352,16 +528,23 @@ impl TimerApp {
                 )
             }
             Mode::AtTime => {
+                let hour = self.read_number(&self.hour, cx).min(23);
+                let minute = self.read_number(&self.minute, cx).min(59);
+                self.hour
+                    .update(cx, |field, cx| field.set_text(format!("{hour:02}"), cx));
+                self.minute
+                    .update(cx, |field, cx| field.set_text(format!("{minute:02}"), cx));
+
                 let now = Local::now();
                 let now_secs = (now.hour() * 3600 + now.minute() * 60 + now.second()) as i64;
-                let target_secs = (self.at_hour * 3600 + self.at_minute * 60) as i64;
+                let target_secs = (hour * 3600 + minute * 60) as i64;
                 let mut delta = target_secs - now_secs;
                 if delta <= 0 {
                     delta += 86_400;
                 }
                 (
                     Instant::now() + Duration::from_secs(delta as u64),
-                    format!("{:02}:{:02} 结束", self.at_hour, self.at_minute),
+                    format!("{hour:02}:{minute:02} 结束"),
                 )
             }
         };
@@ -435,7 +618,11 @@ impl Render for TimerApp {
         let rows: Vec<_> = visible.into_iter().map(|row| {
             let is_selected = selected.as_deref() == Some(row.name.as_str());
             let name_for_click = row.name.clone();
-            let mem_text = format!("{:.0} MB", row.mem as f64 / 1_048_576.0);
+            let mem_text = if row.mem == 0 {
+                "—".to_string()
+            } else {
+                format!("{:.0} MB", row.mem as f64 / 1_048_576.0)
+            };
             let count_text = if row.count > 1 {
                 format!("×{}", row.count)
             } else {
@@ -572,6 +759,7 @@ impl Render for TimerApp {
         let has_selection = self.selected.is_some();
         let mode = self.mode;
         let empty_rules = self.rules.is_empty();
+        let admin = self.admin;
 
         div()
             .flex()
@@ -639,7 +827,35 @@ impl Render for TimerApp {
                                             .hover(|style| style.bg(c(PANEL_SOFT)))
                                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
                                             .child("刷新"),
-                                    ),
+                                    )
+                                    .child(if admin {
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(c(ACCENT))
+                                            .child("管理员")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("elevate")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .bg(c(PANEL))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(c(ACCENT_SOFT)))
+                                            .on_click(cx.listener(|_, _, _, _| {
+                                                if relaunch_as_admin() {
+                                                    std::process::exit(0);
+                                                }
+                                            }))
+                                            .child("管理员模式")
+                                            .into_any_element()
+                                    }),
                             ),
                     )
                     .child(self.filter.clone())
@@ -744,27 +960,27 @@ impl Render for TimerApp {
                                     .gap_2()
                                     .child(stepper(
                                         "hour",
-                                        self.at_hour,
+                                        self.hour.clone(),
                                         cx.listener(|this, _, _, cx| {
-                                            this.at_hour = (this.at_hour + 23) % 24;
-                                            cx.notify();
+                                            let field = this.hour.clone();
+                                            this.bump(&field, -1, 24, cx);
                                         }),
                                         cx.listener(|this, _, _, cx| {
-                                            this.at_hour = (this.at_hour + 1) % 24;
-                                            cx.notify();
+                                            let field = this.hour.clone();
+                                            this.bump(&field, 1, 24, cx);
                                         }),
                                     ))
                                     .child(div().text_lg().text_color(c(MUTED)).child(":"))
                                     .child(stepper(
                                         "minute",
-                                        self.at_minute,
+                                        self.minute.clone(),
                                         cx.listener(|this, _, _, cx| {
-                                            this.at_minute = (this.at_minute + 55) % 60;
-                                            cx.notify();
+                                            let field = this.minute.clone();
+                                            this.bump(&field, -5, 60, cx);
                                         }),
                                         cx.listener(|this, _, _, cx| {
-                                            this.at_minute = (this.at_minute + 5) % 60;
-                                            cx.notify();
+                                            let field = this.minute.clone();
+                                            this.bump(&field, 5, 60, cx);
                                         }),
                                     )),
                             )
@@ -873,7 +1089,7 @@ fn mode_button(
 
 fn stepper(
     name: &'static str,
-    value: u32,
+    field: Entity<TextField>,
     down: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     up: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -900,16 +1116,7 @@ fn stepper(
                 .on_click(down)
                 .child("-"),
         )
-        .child(
-            div()
-                .w(px(30.))
-                .flex()
-                .justify_center()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(TEXT))
-                .child(SharedString::from(format!("{value:02}"))),
-        )
+        .child(div().w(px(40.)).child(field))
         .child(
             div()
                 .id(SharedString::from(format!("{name}-up")))
