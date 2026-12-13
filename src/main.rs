@@ -850,6 +850,10 @@ impl Render for TimerApp {
                                             .hover(|style| style.bg(c(ACCENT_SOFT)))
                                             .on_click(cx.listener(|_, _, _, _| {
                                                 if relaunch_as_admin() {
+                                                    // The elevated process starts suspended and is
+                                                    // resumed by the elevation broker. Exiting too
+                                                    // early leaves it suspended with no window.
+                                                    std::thread::sleep(Duration::from_millis(1500));
                                                     std::process::exit(0);
                                                 }
                                             }))
