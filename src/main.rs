@@ -3,8 +3,9 @@
 use std::{
     cell::Cell,
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::{Local, Timelike};
@@ -1062,8 +1063,65 @@ enum Mode {
 struct Rule {
     id: u64,
     target: String,
-    deadline: Instant,
+    /// Deadline as Unix seconds, so pending rules survive app restarts.
+    deadline_unix: i64,
     label: String,
+}
+
+fn rules_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        return PathBuf::from(dir).join("app-timer").join("tasks.txt");
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("app-timer-tasks.txt")
+}
+
+fn save_rules(rules: &[Rule]) -> Result<(), String> {
+    let path = rules_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let mut text = String::new();
+    for rule in rules {
+        text.push_str(&format!(
+            "{}\t{}\t{}\n",
+            rule.deadline_unix, rule.target, rule.label
+        ));
+    }
+    std::fs::write(&path, text).map_err(|err| err.to_string())
+}
+
+fn load_rules() -> Vec<Rule> {
+    let Ok(text) = std::fs::read_to_string(rules_path()) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(deadline), Some(target), Some(label)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(deadline_unix) = deadline.trim().parse::<i64>() else {
+            continue;
+        };
+        let target = target.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let id = rules.len() as u64 + 1;
+        rules.push(Rule {
+            id,
+            target: target.to_string(),
+            deadline_unix,
+            label: label.to_string(),
+        });
+    }
+    rules
 }
 
 struct TimerApp {
@@ -1132,6 +1190,14 @@ impl TimerApp {
             }
         });
 
+        let restored = load_rules();
+        let next_id = restored.iter().map(|rule| rule.id).max().unwrap_or(0) + 1;
+        let mut logs = vec!["就绪：选中左边一个进程，设定时间后点开始".to_string()];
+        if !restored.is_empty() {
+            let stamp = Local::now().format("%H:%M:%S");
+            logs.insert(0, format!("{stamp}  已恢复 {} 个未完成任务", restored.len()));
+        }
+
         Self {
             filter,
             minutes,
@@ -1140,9 +1206,9 @@ impl TimerApp {
             procs: snapshot_processes(),
             selected: None,
             mode: Mode::Countdown,
-            rules: Vec::new(),
-            logs: vec!["就绪：选中左边一个进程，设定时间后点开始".to_string()],
-            next_id: 1,
+            rules: restored,
+            logs,
+            next_id,
             admin: is_admin(),
             close_hooked: false,
             hwnd_synced: false,
@@ -1173,18 +1239,25 @@ impl TimerApp {
         self.logs.truncate(60);
     }
 
+    fn persist_rules(&mut self) {
+        if let Err(err) = save_rules(&self.rules) {
+            self.push_log(format!("保存任务失败：{err}"));
+        }
+    }
+
     fn check_deadlines(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = Local::now().timestamp();
         let due: Vec<Rule> = self
             .rules
             .iter()
-            .filter(|rule| rule.deadline <= now)
+            .filter(|rule| rule.deadline_unix <= now)
             .cloned()
             .collect();
         if due.is_empty() {
             return;
         }
-        self.rules.retain(|rule| rule.deadline > now);
+        self.rules.retain(|rule| rule.deadline_unix > now);
+        self.persist_rules();
 
         for rule in due {
             self.push_log(format!("时间到，开始结束 {}", rule.target));
@@ -1212,7 +1285,7 @@ impl TimerApp {
             return;
         };
 
-        let (deadline, label) = match self.mode {
+        let (deadline_unix, label) = match self.mode {
             Mode::Countdown => {
                 let text = self.minutes.read(cx).text().trim().to_string();
                 let minutes: u64 = text.parse().unwrap_or(0);
@@ -1222,7 +1295,7 @@ impl TimerApp {
                     return;
                 }
                 (
-                    Instant::now() + Duration::from_secs(minutes * 60),
+                    Local::now().timestamp() + (minutes * 60) as i64,
                     format!("{minutes} 分钟后"),
                 )
             }
@@ -1242,7 +1315,7 @@ impl TimerApp {
                     delta += 86_400;
                 }
                 (
-                    Instant::now() + Duration::from_secs(delta as u64),
+                    now.timestamp() + delta,
                     format!("{hour:02}:{minute:02} 结束"),
                 )
             }
@@ -1254,9 +1327,10 @@ impl TimerApp {
         self.rules.push(Rule {
             id,
             target,
-            deadline,
+            deadline_unix,
             label,
         });
+        self.persist_rules();
         cx.notify();
     }
 
@@ -1342,7 +1416,7 @@ impl Render for TimerApp {
             .collect();
 
         let selected = self.selected.clone();
-        let now = Instant::now();
+        let now_unix = Local::now().timestamp();
 
         let rows: Vec<_> = visible.into_iter().map(|row| {
             let is_selected = selected.as_deref() == Some(row.name.as_str());
@@ -1405,7 +1479,7 @@ impl Render for TimerApp {
 
         let rules = self.rules.clone();
         let rule_rows = rules.into_iter().map(|rule| {
-            let remaining = rule.deadline.saturating_duration_since(now).as_secs();
+            let remaining = (rule.deadline_unix - now_unix).max(0) as u64;
             let countdown = if remaining >= 3600 {
                 format!(
                     "{}:{:02}:{:02}",
@@ -1466,6 +1540,7 @@ impl Render for TimerApp {
                                 .hover(|style| style.text_color(c(DANGER)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.rules.retain(|rule| rule.id != id);
+                                    this.persist_rules();
                                     cx.notify();
                                 }))
                                 .child("取消"),
